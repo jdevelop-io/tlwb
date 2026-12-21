@@ -328,44 +328,44 @@ describe('withBoard', () => {
   })
 
   it('publishes the agent presence, then removes it after presenceMs', async () => {
-    // Only setTimeout/clearTimeout are faked: postgres.js schedules its
-    // socket writes with a real setImmediate, and this test still runs
-    // withBoard's role resolution against the real database.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try {
-      const { boardId, editKey, room, released, deps } = await setup()
-      const watcher = observer(room)
-      await withBoard(
-        { ...deps, presenceMs: 5000 },
-        { boardId, key: editKey },
-        'edit',
-        async (client) => {
-          client.present({
-            name: 'Claude',
-            cursor: { x: 10, y: 20 },
-            selectedIds: ['r1'],
-          })
-        },
-      )
-      await room.drain()
-      expect(awarenessStates(watcher)).toEqual([
-        {
+    // Real timers on purpose: faking setTimeout also stalls postgres.js
+    // (role resolution and pool shutdown run against the real database),
+    // which made this test time out on slower CI runners.
+    const presenceMs = 300
+    const { boardId, editKey, room, released, deps } = await setup()
+    const watcher = observer(room)
+    await withBoard(
+      { ...deps, presenceMs },
+      { boardId, key: editKey },
+      'edit',
+      async (client) => {
+        client.present({
           name: 'Claude',
-          color: AGENT_COLOR,
-          isAgent: true,
           cursor: { x: 10, y: 20 },
           selectedIds: ['r1'],
-        },
-      ])
-      expect(room.connectionCount()).toBe(2)
-      expect(released).toEqual([])
+        })
+      },
+    )
+    await room.drain()
+    expect(awarenessStates(watcher)).toEqual([
+      {
+        name: 'Claude',
+        color: AGENT_COLOR,
+        isAgent: true,
+        cursor: { x: 10, y: 20 },
+        selectedIds: ['r1'],
+      },
+    ])
+    expect(room.connectionCount()).toBe(2)
+    expect(released).toEqual([])
 
-      vi.advanceTimersByTime(5000)
-      expect(room.connectionCount()).toBe(1)
-      expect(released).toEqual([boardId])
-      expect(awarenessStates(watcher)).toEqual([])
-    } finally {
-      vi.useRealTimers()
-    }
+    await vi.waitFor(
+      () => {
+        expect(room.connectionCount()).toBe(1)
+      },
+      { timeout: 3000, interval: 20 },
+    )
+    expect(released).toEqual([boardId])
+    expect(awarenessStates(watcher)).toEqual([])
   })
 })
