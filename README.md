@@ -58,7 +58,8 @@ docker compose up -d
 Then open `http://localhost:8080`. The images are published to the
 GitHub Container Registry from every green commit on `main`, as
 `ghcr.io/jdevelop-io/tlwb-web` and `ghcr.io/jdevelop-io/tlwb-collab-server`,
-tagged `latest` and `sha-<commit>`. To run your own changes instead,
+tagged `latest` and `sha-<commit>`, and a release tag `v1.2.3` adds
+`1.2.3` and `1.2`: pin a version in production. To run your own changes instead,
 build locally with `docker compose up --build`. For development, run Postgres and
 the server (`docker compose up -d postgres`, then
 `DATABASE_URL=postgres://tlwb:tlwb@localhost:5432/tlwb CORS_ORIGIN=http://localhost:5173 pnpm --filter @tlwb/collab-server dev`)
