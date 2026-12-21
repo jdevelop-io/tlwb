@@ -263,3 +263,73 @@ describe('WebSocket ownership', () => {
     }
   })
 })
+
+describe('WebSocket abuse limits', () => {
+  it('closes a connection that keeps asking for the whole document', async () => {
+    const server = await serve()
+    try {
+      const client = new WsClient(server.url)
+      let closeCode: number | null = null
+      client.on('close', (code) => {
+        closeCode = code
+      })
+      await new Promise((resolve) => client.on('open', resolve))
+      // Sync step 1 with an empty state vector: `0, 0, length 1, 0`.
+      for (let i = 0; i < 6; i += 1) {
+        client.send(new Uint8Array([0, 0, 1, 0]))
+      }
+      await waitFor(() => closeCode !== null)
+      expect(closeCode).toBe(4429)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('refuses more concurrent connections per address than configured', async () => {
+    const server = await serve({ WS_MAX_CONNECTIONS_PER_IP: '2' })
+    try {
+      const open = async () => {
+        const client = new WsClient(server.url)
+        return await new Promise<{ client: WsClient; ok: boolean }>(
+          (resolve) => {
+            client.on('open', () => resolve({ client, ok: true }))
+            client.on('error', () => resolve({ client, ok: false }))
+          },
+        )
+      }
+      const first = await open()
+      const second = await open()
+      const third = await open()
+      expect([first.ok, second.ok, third.ok]).toEqual([true, true, false])
+      first.client.close()
+      await waitFor(() => first.client.readyState === first.client.CLOSED)
+      // The slot is freed once the socket is gone.
+      await waitForAsync(async () => (await open()).ok)
+      second.client.close()
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('limits how many handshakes one address may start per minute', async () => {
+    const server = await serve({ WS_UPGRADES_PER_MIN: '2' })
+    try {
+      const results: boolean[] = []
+      for (let i = 0; i < 3; i += 1) {
+        const client = new WsClient(server.url)
+        results.push(
+          await new Promise<boolean>((resolve) => {
+            client.on('open', () => {
+              client.close()
+              resolve(true)
+            })
+            client.on('error', () => resolve(false))
+          }),
+        )
+      }
+      expect(results).toEqual([true, true, false])
+    } finally {
+      await server.close()
+    }
+  })
+})

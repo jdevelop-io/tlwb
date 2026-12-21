@@ -4,15 +4,16 @@ import { bodyLimit } from 'hono/body-limit'
 import { cors } from 'hono/cors'
 import { HTTPException } from 'hono/http-exception'
 import type { Config } from './config'
-import { getAsset, putAsset } from './db/assets'
+import { assetExists, boardAssetUsage, getAsset, putAsset } from './db/assets'
 import { type BoardRecord, findBoard } from './db/boards'
 import type { Db } from './db/client'
 import { type Env, type Extension, identify } from './extension'
+import { readImageSize } from './image-size'
 import { issueBoard } from './issue-board'
 import { type Role, resolveRole } from './keys'
 import { log } from './log'
 import { createMcpApp } from './mcp'
-import { createIpLimiter, type IpLimiter } from './rate-limit'
+import { createIpLimiter, type IpLimiter, ipKey } from './rate-limit'
 import type { RoomRegistry } from './rooms'
 
 export interface HttpDeps {
@@ -94,6 +95,20 @@ export function createApp(deps: HttpDeps): Hono<Env> {
     60_000,
     now,
   )
+  const uploadLimiter: IpLimiter = createIpLimiter(
+    config.assetUploadsPerMin,
+    60_000,
+    now,
+  )
+  // Each upload is held in memory whole (and again while Postgres
+  // encodes it): concurrent ones are capped so a burst cannot exhaust
+  // the heap every live board shares, and per address so one client
+  // trickling bodies slowly cannot hold every slot.
+  const MAX_CONCURRENT_UPLOADS = 8
+  const MAX_UPLOADS_PER_IP = 2
+  const UPLOAD_BODY_TIMEOUT_MS = 60_000
+  let uploadsInFlight = 0
+  const uploadsPerIp = new Map<string, number>()
 
   app.use('/boards', cors({ origin: config.corsOrigin }))
   app.use('/boards/*', cors({ origin: config.corsOrigin }))
@@ -160,6 +175,36 @@ export function createApp(deps: HttpDeps): Hono<Env> {
 
   app.put(
     '/boards/:boardId/assets/:hash',
+    async (c, next) => {
+      // Cheap refusals first, before a single body byte is read.
+      if (!HASH.test(c.req.param('hash'))) {
+        return c.json({ error: 'hash does not match the content' }, 400)
+      }
+      const ip = ipKey(clientIp(c, config.trustProxy))
+      const mine = uploadsPerIp.get(ip) ?? 0
+      if (
+        uploadsInFlight >= MAX_CONCURRENT_UPLOADS ||
+        mine >= MAX_UPLOADS_PER_IP
+      ) {
+        return c.json({ error: 'server busy, retry later' }, 503)
+      }
+      if (!uploadLimiter.take(ip)) {
+        return c.json({ error: 'too many uploads' }, 429)
+      }
+      uploadsInFlight += 1
+      uploadsPerIp.set(ip, mine + 1)
+      try {
+        await next()
+      } finally {
+        uploadsInFlight -= 1
+        const left = (uploadsPerIp.get(ip) ?? 1) - 1
+        if (left > 0) {
+          uploadsPerIp.set(ip, left)
+        } else {
+          uploadsPerIp.delete(ip)
+        }
+      }
+    },
     bodyLimit({
       maxSize: config.maxAssetBytes,
       onError: (c) => c.json({ error: 'asset too large' }, 413),
@@ -175,13 +220,53 @@ export function createApp(deps: HttpDeps): Hono<Env> {
       if (!mime) {
         return c.json({ error: 'only raster images are accepted' }, 415)
       }
-      const bytes = new Uint8Array(await c.req.arrayBuffer())
+      // Already stored: nothing to count against the quota, and the body
+      // need not be read at all.
+      if (await assetExists(db, boardId, hash)) {
+        return c.json({ hash }, 200)
+      }
+      // Asset storage lives in Postgres, on the disk every board shares:
+      // each board gets a bounded share of it.
+      const usage = await boardAssetUsage(db, boardId)
+      if (
+        usage.count >= config.maxBoardAssets ||
+        usage.bytes >= config.maxBoardAssetBytes
+      ) {
+        return c.json({ error: 'board image storage is full' }, 413)
+      }
+      // A body trickled in slowly holds an upload slot: it gets a deadline.
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const body = await Promise.race([
+        c.req.arrayBuffer(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), UPLOAD_BODY_TIMEOUT_MS)
+        }),
+      ]).finally(() => clearTimeout(timer))
+      if (body === null) {
+        return c.json({ error: 'upload too slow' }, 408)
+      }
+      const bytes = Buffer.from(body)
       if (bytes.byteLength > config.maxAssetBytes) {
         return c.json({ error: 'asset too large' }, 413)
       }
+      if (usage.bytes + bytes.byteLength > config.maxBoardAssetBytes) {
+        return c.json({ error: 'board image storage is full' }, 413)
+      }
       const actual = createHash('sha256').update(bytes).digest('hex')
-      if (!HASH.test(hash) || actual !== hash) {
+      if (actual !== hash) {
         return c.json({ error: 'hash does not match the content' }, 400)
+      }
+      const size = readImageSize(bytes, mime)
+      if (
+        !size ||
+        size.width < 1 ||
+        size.height < 1 ||
+        size.width * size.height > config.maxImagePixels
+      ) {
+        return c.json(
+          { error: 'image dimensions unreadable or too large' },
+          422,
+        )
       }
       const outcome = await putAsset(db, { boardId, hash, mime, bytes })
       return c.json({ hash }, outcome === 'created' ? 201 : 200)
@@ -199,7 +284,9 @@ export function createApp(deps: HttpDeps): Hono<Env> {
     }
     return c.body(new Uint8Array(asset.bytes), 200, {
       'Content-Type': normalizeMime(asset.mime) ?? 'application/octet-stream',
-      'Cache-Control': 'public, max-age=31536000, immutable',
+      // `private`: the request carried a board key, and a shared cache
+      // must never hand these bytes to someone without one.
+      'Cache-Control': 'private, max-age=31536000, immutable',
       // The stored type is an allowlisted raster one, but a cached
       // response lives for a year: never let a sniffing browser
       // reinterpret those bytes as something scriptable.

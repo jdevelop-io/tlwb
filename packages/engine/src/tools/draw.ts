@@ -1,6 +1,7 @@
 import { normalizeLinearPoints } from '../geometry/points'
 import { createElement } from '../model/create'
 import type { ElementId, Point } from '../model/element'
+import { ELEMENT_LIMITS } from '../model/validate'
 import type { Tool, ToolOverlay } from './types'
 import { topIndex } from './types'
 
@@ -37,6 +38,11 @@ export function createDrawTool(): Tool {
     },
     onPointerMove(input, context) {
       if (!worldPoints || !id) {
+        return
+      }
+      // Past this the collaboration server refuses the element and
+      // closes the connection: the stroke simply stops growing.
+      if (worldPoints.length >= ELEMENT_LIMITS.points) {
         return
       }
       worldPoints.push(input.world)

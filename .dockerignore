@@ -9,3 +9,10 @@ node_modules
 **/__diffs__
 **/test-results
 **/playwright-report
+# Local secrets and editor state never belong in an image.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+.idea
+.vscode

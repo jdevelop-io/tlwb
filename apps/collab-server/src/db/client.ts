@@ -13,7 +13,13 @@ export interface Database {
 
 /** Connects and applies pending migrations; the image is the deployment. */
 export async function connectDatabase(url: string): Promise<Database> {
-  const sql = postgres(url)
+  // A bounded pool, and no statement allowed to hold a connection for
+  // more than 30 seconds: one slow query cannot starve every board.
+  const sql = postgres(url, {
+    max: 10,
+    idle_timeout: 60,
+    connection: { statement_timeout: 30_000 },
+  })
   const db = drizzle(sql, { schema })
   await migrate(db, {
     migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),

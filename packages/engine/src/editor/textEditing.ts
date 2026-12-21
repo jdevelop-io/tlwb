@@ -9,6 +9,7 @@ import type {
   TextElement,
 } from '../model/element'
 import { deleteElements } from '../model/operations'
+import { ELEMENT_LIMITS } from '../model/validate'
 import type { TextSize, TextSpec } from '../render/text'
 import type { BoardChange } from '../store/types'
 
@@ -70,9 +71,11 @@ export function resolveDoubleClick(
 export function commitTextChanges(
   elements: readonly BoardElement[],
   id: ElementId,
-  text: string,
+  rawText: string,
   measure: Measure,
 ): BoardChange[] {
+  // Longer text is refused by the collaboration server: cut it here.
+  const text = rawText.slice(0, ELEMENT_LIMITS.text)
   const element = elements.find((candidate) => candidate.id === id)
   if (element?.type !== 'text') {
     return []

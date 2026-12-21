@@ -30,6 +30,12 @@ Or the whole stack: `docker compose up`.
 | `COMPACT_AFTER_UPDATES` | `500`      | Residual updates before compaction     |
 | `RATE_LIMIT_PER_10S`    | `200`      | Messages per connection per 10 seconds |
 | `CREATE_LIMIT_PER_MIN`  | `10`       | Board creations per IP per minute      |
+| `WS_MAX_CONNECTIONS_PER_IP` | `50`   | Concurrent WebSockets per address      |
+| `WS_UPGRADES_PER_MIN`   | `120`      | WebSocket handshakes per address per minute |
+| `ASSET_UPLOADS_PER_MIN` | `60`       | Image uploads per address per minute   |
+| `MAX_BOARD_ASSETS`      | `300`      | Images one board may store             |
+| `MAX_BOARD_ASSET_BYTES` | `104857600` | Total image bytes one board may store |
+| `MAX_IMAGE_PIXELS`      | `50000000` | Largest image (width x height) an upload may declare |
 | `TRUST_PROXY`           | `false`    | Read the client address from `X-Forwarded-For` |
 | `PUBLIC_URL`            | `CORS_ORIGIN` | The server's own public origin, used to build the share URLs MCP returns |
 | `MCP_LIMIT_PER_MIN`     | `120`      | MCP requests per IP per minute         |
@@ -48,6 +54,13 @@ caps how often one address can trigger one. Raise them together only
 where the server is not also carrying latency-sensitive collaboration
 traffic, and note that `read_board` spends the render budget only when
 it is asked for an image.
+
+Every per-address limit keys an IPv6 client by its /64, the block a
+single client usually controls. The WebSocket also drops a peer that
+stops reading (its send buffer past twice `MAX_DOC_BYTES`), answers a
+handful of full-document requests (sync step 1, query-awareness) per
+connection per 30 seconds, and applies a peer's awareness only for the
+client ids it announced first.
 
 Turn `TRUST_PROXY` on only when a reverse proxy you control sets
 `X-Forwarded-For`: the creation limit then keys on its last entry, the
@@ -157,11 +170,11 @@ other's. Compose makes the overlap easy to reach by accident, so
 `docker compose up -d --no-deps collab-server` after a `stop`, not a
 rolling replacement.
 
-Asset storage is unbounded on purpose for now: there is no per-board
-quota, no rate limit on `PUT`, and no garbage collection of blobs no
-element references any more. The product ceiling is images of a few
-megabytes each and a few hundred per board, and nothing enforces it, so
-the deployment is expected to sit behind a rate-limiting proxy.
+Asset storage is bounded per board (`MAX_BOARD_ASSETS`,
+`MAX_BOARD_ASSET_BYTES`), uploads are rate limited per address and at
+at most eight run at once (two per address), and an image whose header declares more than
+`MAX_IMAGE_PIXELS` is refused. Blobs no element references any more are
+still never collected.
 
 ## Tests
 

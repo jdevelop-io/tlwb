@@ -57,6 +57,30 @@ describe('server client', () => {
     expect(new Headers(init.headers).get('content-type')).toBe('image/png')
   })
 
+  it('retries an upload the server rate limited, then gives up', async () => {
+    const statuses = [429, 503, 201]
+    const fetchFn = vi.fn(
+      async () => new Response(null, { status: statuses.shift() ?? 500 }),
+    ) as unknown as typeof fetch
+    const waits: number[] = []
+    const wait = async (ms: number) => {
+      waits.push(ms)
+    }
+    const blob = new Blob(['x'], { type: 'image/png' })
+    await uploadAsset('b', 'h', blob, 'e', fetchFn, wait)
+    expect(waits).toEqual([2_000, 4_000])
+
+    const always = vi.fn(
+      async () => new Response(null, { status: 429 }),
+    ) as unknown as typeof fetch
+    await expect(
+      uploadAsset('b', 'h', blob, 'e', always, wait),
+    ).rejects.toMatchObject({ status: 429 })
+    await expect(
+      uploadAsset('b', 'h', blob, 'e', respond(413), wait),
+    ).rejects.toMatchObject({ status: 413 })
+  })
+
   it('fetches an asset and answers null on 404', async () => {
     const found = vi.fn(
       async () =>

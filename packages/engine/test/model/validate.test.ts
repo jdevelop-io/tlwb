@@ -86,4 +86,33 @@ describe('validateElement', () => {
     })
     expect(validateElement(line)).toBe(false)
   })
+
+  it('rejects finite values far outside what the editor produces', () => {
+    const rect = createElement('rectangle', { index: 'a0' })
+    // An ellipse this wide sends the sketch renderer into a loop that
+    // never ends in every browser that opens the board.
+    expect(validateElement({ ...rect, type: 'ellipse', width: 1e160 })).toBe(
+      false,
+    )
+    expect(validateElement({ ...rect, x: 1e12 })).toBe(false)
+    expect(validateElement({ ...rect, strokeWidth: 1e6 })).toBe(false)
+    expect(validateElement({ ...rect, sketchiness: -1 })).toBe(false)
+    expect(validateElement({ ...rect, opacity: 2 })).toBe(false)
+    expect(validateElement({ ...rect, id: 'i'.repeat(500) })).toBe(false)
+    expect(validateElement({ ...rect, strokeColor: '#'.repeat(500) })).toBe(
+      false,
+    )
+    expect(validateElement({ ...rect, width: -200, height: -50 })).toBe(true)
+
+    const draw = createElement('draw', { index: 'a0' })
+    const many = Array.from({ length: 10_001 }, (_, i) => ({ x: i, y: 0 }))
+    expect(validateElement({ ...draw, points: many })).toBe(false)
+    expect(validateElement({ ...draw, points: many.slice(0, 10_000) })).toBe(
+      true,
+    )
+
+    const text = createElement('text', { index: 'a0' })
+    expect(validateElement({ ...text, fontSize: 0 })).toBe(false)
+    expect(validateElement({ ...text, text: 't'.repeat(20_001) })).toBe(false)
+  })
 })

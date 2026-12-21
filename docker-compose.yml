@@ -7,8 +7,10 @@ services:
       POSTGRES_DB: tlwb
     ports:
       # A development convenience: psql and the end-to-end suite run on
-      # the host and dial the database directly.
-      - "5432:5432"
+      # the host and dial the database directly. Bound to loopback only:
+      # Docker publishes ports around the host firewall, and this
+      # database has a well-known password.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -26,6 +28,7 @@ services:
       NODE_ENV: production
       DATABASE_URL: postgres://tlwb:tlwb@postgres:5432/tlwb
       CORS_ORIGIN: http://localhost:8080
+      PUBLIC_URL: http://localhost:8080
       # The web container's Caddy is the only thing that reaches this
       # service, and it forwards exactly one X-Forwarded-For address:
       # the visitor's, resolved through any front proxy on a private
@@ -46,7 +49,8 @@ services:
       context: .
       dockerfile: apps/web/Dockerfile
     ports:
-      - "8080:8080"
+      # Loopback only: put a TLS reverse proxy in front to expose it.
+      - "127.0.0.1:8080:8080"
     depends_on:
       - collab-server
 

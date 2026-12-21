@@ -1,41 +1,56 @@
-import { type BoardElement, getElementBounds } from '@tlwb/engine'
+import {
+  type BoardElement,
+  ELEMENT_LIMITS,
+  getElementBounds,
+} from '@tlwb/engine'
 import { z } from 'zod'
 import type { AgentPresence } from '../agent-client'
 
-const point = z.object({ x: z.number(), y: z.number() })
-const binding = z.object({ elementId: z.string() }).nullable()
+// The engine's own bounds (`ELEMENT_LIMITS`), repeated here so an agent
+// gets a schema error naming the field instead of a refused batch.
+const L = ELEMENT_LIMITS
+const coordinate = z.number().min(-L.coordinate).max(L.coordinate)
+const size = z.number().min(-L.size).max(L.size)
+const elementId = z.string().min(1).max(L.id)
+const color = z.string().max(L.color)
+
+const point = z.object({ x: coordinate, y: coordinate })
+const binding = z.object({ elementId }).nullable()
 
 const style = {
-  angle: z.number().optional().describe('Radians'),
-  strokeColor: z.string().optional(),
-  fillColor: z.string().nullable().optional(),
-  strokeWidth: z.number().optional(),
+  angle: z.number().min(-L.angle).max(L.angle).optional().describe('Radians'),
+  strokeColor: color.optional(),
+  fillColor: color.nullable().optional(),
+  strokeWidth: z.number().min(0).max(L.strokeWidth).optional(),
   strokeStyle: z.enum(['solid', 'dashed']).optional(),
-  sketchiness: z.number().optional().describe('0 clean, 1 hand-drawn, 2 rough'),
-  opacity: z.number().optional().describe('0 to 1'),
-  groupId: z.string().nullable().optional(),
+  sketchiness: z
+    .number()
+    .min(0)
+    .max(L.sketchiness)
+    .optional()
+    .describe('0 clean, 1 hand-drawn, 2 rough'),
+  opacity: z.number().min(0).max(1).optional().describe('0 to 1'),
+  groupId: z.string().max(L.id).nullable().optional(),
 }
 
 const box = {
-  id: z
-    .string()
-    .min(1)
+  id: elementId
     .optional()
     .describe(
       'Optional: set it to bind an arrow to this element in the same batch',
     ),
-  x: z.number(),
-  y: z.number(),
-  width: z.number(),
-  height: z.number(),
+  x: coordinate,
+  y: coordinate,
+  width: size,
+  height: size,
   ...style,
 }
 
 const textProps = {
-  fontSize: z.number().optional(),
+  fontSize: z.number().positive().max(L.fontSize).optional(),
   fontFamily: z.enum(['hand', 'ui']).optional(),
   textAlign: z.enum(['left', 'center', 'right']).optional(),
-  containerId: z.string().nullable().optional(),
+  containerId: z.string().max(L.id).nullable().optional(),
 }
 
 // Bounds on a single element's own shape, distinct from `mcpMaxBatch`
@@ -81,11 +96,11 @@ export const elementInput = z.discriminatedUnion('type', [
 export type ElementInput = z.infer<typeof elementInput>
 
 export const elementPatch = z.object({
-  id: z.string(),
-  x: z.number().optional(),
-  y: z.number().optional(),
-  width: z.number().optional(),
-  height: z.number().optional(),
+  id: elementId,
+  x: coordinate.optional(),
+  y: coordinate.optional(),
+  width: size.optional(),
+  height: size.optional(),
   ...style,
   points: points.optional(),
   startBinding: binding.optional(),
@@ -104,7 +119,7 @@ export function elementPatchSchema(maxBatch: number) {
 }
 
 export function idsSchema(maxBatch: number) {
-  return z.array(z.string()).min(1).max(maxBatch)
+  return z.array(elementId).min(1).max(maxBatch)
 }
 
 export const agentNameParam = z

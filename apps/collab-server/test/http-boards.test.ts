@@ -219,7 +219,11 @@ describe('extension', () => {
   it('lets identify grant the owner edit on assets without a key', async () => {
     const owner = app({}, undefined, { identify: async () => ({ id: 'p3' }) })
     const created = await (await owner.request(post())).json()
-    const bytes = new Uint8Array([137, 80, 78, 71])
+    // A PNG signature and an IHDR declaring 1x1: all the server reads.
+    const bytes = new Uint8Array([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1,
+      0, 0, 0, 1, 8, 6, 0, 0, 0,
+    ])
     const hash = createHash('sha256').update(bytes).digest('hex')
     const put = await owner.request(
       new Request(`http://server/boards/${created.boardId}/assets/${hash}`, {

@@ -10,6 +10,18 @@ export interface Config {
   compactAfterUpdates: number
   rateLimitPer10s: number
   createLimitPerMin: number
+  /** Concurrent WebSockets one address (an IPv6 /64) may hold. */
+  wsMaxConnectionsPerIp: number
+  /** WebSocket handshakes one address may start per minute. */
+  wsUpgradesPerMin: number
+  /** Image uploads one address may send per minute. */
+  assetUploadsPerMin: number
+  /** Bytes of images one board may store in total. */
+  maxBoardAssetBytes: number
+  /** Images one board may store. */
+  maxBoardAssets: number
+  /** Largest image, in pixels, an upload may declare. */
+  maxImagePixels: number
   trustProxy: boolean
   /** Origin the share URLs returned by MCP are built on. */
   publicUrl: string
@@ -86,6 +98,14 @@ export function loadConfig(env: Env): Config {
     compactAfterUpdates: integer(env, 'COMPACT_AFTER_UPDATES', 500),
     rateLimitPer10s: integer(env, 'RATE_LIMIT_PER_10S', 200),
     createLimitPerMin: integer(env, 'CREATE_LIMIT_PER_MIN', 10),
+    wsMaxConnectionsPerIp: integer(env, 'WS_MAX_CONNECTIONS_PER_IP', 50),
+    wsUpgradesPerMin: integer(env, 'WS_UPGRADES_PER_MIN', 120),
+    assetUploadsPerMin: integer(env, 'ASSET_UPLOADS_PER_MIN', 60),
+    maxBoardAssetBytes: integer(env, 'MAX_BOARD_ASSET_BYTES', 104_857_600),
+    maxBoardAssets: integer(env, 'MAX_BOARD_ASSETS', 300),
+    // Every peer decodes an image into 4 bytes a pixel: 50M pixels is a
+    // 48-megapixel photo, and 200 MB in each browser.
+    maxImagePixels: integer(env, 'MAX_IMAGE_PIXELS', 50_000_000),
     // Off by default: with nothing in front, X-Forwarded-For is
     // written by the client itself. The shipped Compose file turns it
     // on, where the server is only reachable through Caddy.

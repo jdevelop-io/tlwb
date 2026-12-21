@@ -1,7 +1,7 @@
 import { createElement } from '@tlwb/engine'
 import * as encoding from 'lib0/encoding'
 import { describe, expect, it } from 'vitest'
-import { Awareness } from 'y-protocols/awareness'
+import { Awareness, applyAwarenessUpdate } from 'y-protocols/awareness'
 import * as Y from 'yjs'
 import {
   awarenessClientIds,
@@ -515,8 +515,9 @@ describe('createRoom', () => {
     room.join(alice)
     room.join(bob)
 
-    // Alice announces more identifiers than MAX_AWARENESS_IDS (32) in a
-    // single message; only the first 32 are hers to remove on leave.
+    // Alice announces more identifiers than MAX_AWARENESS_IDS (4) in a
+    // single message; only the first 4 are hers, applied, and removed on
+    // leave.
     await room.handleMessage(alice, manyAwarenessIds(40))
 
     const before = bob.received.length
@@ -527,7 +528,7 @@ describe('createRoom', () => {
       .filter((m) => m.kind === 'awareness')
     expect(removals).toHaveLength(1)
     const removal = removals[0] as { kind: 'awareness'; update: Uint8Array }
-    expect(awarenessClientIds(removal.update)).toHaveLength(32)
+    expect(awarenessClientIds(removal.update)).toHaveLength(4)
 
     room.destroy()
     doc.destroy()
@@ -666,6 +667,199 @@ describe('createRoom', () => {
     )
     expect(calls).toEqual([{ seq: 777, hadElement: true }])
 
+    room.destroy()
+    doc.destroy()
+  })
+
+  it('never applies a state for a clientID another connection announced first', async () => {
+    const { room, doc } = setup()
+    const bob = connection('edit')
+    const mallory = connection('view')
+    room.join(bob)
+    room.join(mallory)
+
+    const client = new Y.Doc()
+    const awareness = new Awareness(client)
+    awareness.setLocalState({ name: 'Bob' })
+    await room.handleMessage(bob, encodeAwareness(awareness, [client.clientID]))
+
+    // Mallory forges Bob's clientID with a far-future clock.
+    const inner = encoding.createEncoder()
+    encoding.writeVarUint(inner, 1)
+    encoding.writeVarUint(inner, client.clientID)
+    encoding.writeVarUint(inner, 2 ** 40)
+    encoding.writeVarString(inner, JSON.stringify({ name: 'Mallory' }))
+    const outer = encoding.createEncoder()
+    encoding.writeVarUint(outer, 1)
+    encoding.writeVarUint8Array(outer, encoding.toUint8Array(inner))
+    await room.handleMessage(mallory, encoding.toUint8Array(outer))
+
+    // Bob still speaks for himself: his next state is not stale.
+    awareness.setLocalState({ name: 'Bob again' })
+    const carol = connection('view')
+    await room.handleMessage(bob, encodeAwareness(awareness, [client.clientID]))
+    room.join(carol)
+    const states = carol.received
+      .map(decodeMessage)
+      .filter((m) => m.kind === 'awareness')
+    expect(states).toHaveLength(1)
+    const mirror = new Awareness(new Y.Doc())
+    applyAwarenessUpdate(
+      mirror,
+      (states[0] as { kind: 'awareness'; update: Uint8Array }).update,
+      null,
+    )
+    expect(mirror.getStates().get(client.clientID)).toEqual({
+      name: 'Bob again',
+      isAgent: false,
+    })
+
+    mirror.destroy()
+    awareness.destroy()
+    client.destroy()
+    room.destroy()
+    doc.destroy()
+  })
+
+  it('resets the agent badge a browser claims, keeps the one the agent sets, and cuts long names', async () => {
+    const { room, doc } = setup()
+    const browser = connection('view')
+    const agent: FakeConnection = { ...connection('edit'), agent: true }
+    agent.send = (data) => agent.received.push(data)
+    const observer = connection('view')
+    room.join(browser)
+    room.join(agent)
+    room.join(observer)
+
+    const fake = new Y.Doc()
+    const fakeAwareness = new Awareness(fake)
+    fakeAwareness.setLocalState({ name: 'x'.repeat(500), isAgent: true })
+    await room.handleMessage(
+      browser,
+      encodeAwareness(fakeAwareness, [fake.clientID]),
+    )
+    const real = new Y.Doc()
+    const realAwareness = new Awareness(real)
+    realAwareness.setLocalState({ name: 'Agent', isAgent: true })
+    await room.handleMessage(
+      agent,
+      encodeAwareness(realAwareness, [real.clientID]),
+    )
+
+    const mirror = new Awareness(new Y.Doc())
+    for (const message of observer.received.map(decodeMessage)) {
+      if (message.kind === 'awareness') {
+        applyAwarenessUpdate(mirror, message.update, null)
+      }
+    }
+    expect(mirror.getStates().get(fake.clientID)).toEqual({
+      name: 'x'.repeat(64),
+      isAgent: false,
+    })
+    expect(mirror.getStates().get(real.clientID)).toEqual({
+      name: 'Agent',
+      isAgent: true,
+    })
+
+    mirror.destroy()
+    fakeAwareness.destroy()
+    realAwareness.destroy()
+    fake.destroy()
+    real.destroy()
+    room.destroy()
+    doc.destroy()
+  })
+
+  it('rejects an element out of bounds, an id that names another key, a long board name, and an unknown root', async () => {
+    const cases: [string, (doc: Y.Doc) => void][] = [
+      [
+        'element r1',
+        (client) =>
+          client.getMap('elements').set('r1', elementMap({ width: 1e160 })),
+      ],
+      [
+        'element r2',
+        (client) => client.getMap('elements').set('r2', elementMap()),
+      ],
+      [
+        'meta.name',
+        (client) => client.getMap('meta').set('name', 'n'.repeat(121)),
+      ],
+      ['meta.extra', (client) => client.getMap('meta').set('extra', 1)],
+      [
+        'unknown root type',
+        (client) => client.getMap('stash').set('blob', 'x'),
+      ],
+    ]
+    for (const [reason, mutate] of cases) {
+      const { room, doc, persisted } = setup()
+      const alice = connection('edit')
+      room.join(alice)
+      const client = new Y.Doc()
+      client.transact(() => mutate(client))
+      await room.handleMessage(
+        alice,
+        encodeUpdate(Y.encodeStateAsUpdate(client)),
+      )
+      expect(alice.closed).toEqual({ code: CLOSE.invalid, reason })
+      expect(persisted).toHaveLength(0)
+      client.destroy()
+      room.destroy()
+      doc.destroy()
+    }
+  })
+
+  it('lets a reconnected client take its clientID over from a silent half-open socket', async () => {
+    let clock = 0
+    const { room, doc } = setup({ now: () => clock })
+    const stale = connection('edit')
+    const fresh = connection('edit')
+    room.join(stale)
+    room.join(fresh)
+    const client = new Y.Doc()
+    const awareness = new Awareness(client)
+    awareness.setLocalState({ name: 'Ada' })
+    await room.handleMessage(
+      stale,
+      encodeAwareness(awareness, [client.clientID]),
+    )
+
+    // Too soon: the first owner still counts as live.
+    clock = 5_000
+    awareness.setLocalState({ name: 'Ada, moved' })
+    await room.handleMessage(
+      fresh,
+      encodeAwareness(awareness, [client.clientID]),
+    )
+    expect(room.doc).toBe(doc)
+    const observer = connection('view')
+    room.join(observer)
+    const read = () => {
+      const mirror = new Awareness(new Y.Doc())
+      for (const message of observer.received.map(decodeMessage)) {
+        if (message.kind === 'awareness') {
+          applyAwarenessUpdate(mirror, message.update, null)
+        }
+      }
+      const state = mirror.getStates().get(client.clientID)
+      mirror.destroy()
+      return state
+    }
+    expect(read()).toEqual({ name: 'Ada', isAgent: false })
+
+    // Silent past the takeover window: the reconnected socket wins, and
+    // the old socket's leave no longer removes the state.
+    clock = 30_000
+    awareness.setLocalState({ name: 'Ada, back' })
+    await room.handleMessage(
+      fresh,
+      encodeAwareness(awareness, [client.clientID]),
+    )
+    room.leave(stale)
+    expect(read()).toEqual({ name: 'Ada, back', isAgent: false })
+
+    awareness.destroy()
+    client.destroy()
     room.destroy()
     doc.destroy()
   })

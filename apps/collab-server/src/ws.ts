@@ -9,7 +9,7 @@ import { roleFor } from './http'
 import type { Role } from './keys'
 import { log } from './log'
 import { CLOSE } from './protocol'
-import { createTokenBucket } from './rate-limit'
+import { createIpLimiter, createTokenBucket, ipKey } from './rate-limit'
 import type { RoomConnection } from './room'
 import type { RoomRegistry } from './rooms'
 
@@ -39,6 +39,30 @@ const MAX_PENDING_MESSAGES = 8
 // of the process. Also keeps the wire warm for clients that give up on
 // a silent server. Matches what y-websocket's own server does.
 const PING_INTERVAL_MS = 30_000
+
+// Answering a sync step 1 encodes and sends the whole document, and a
+// query-awareness every peer's state: a few bytes in, megabytes out. A
+// client sends one step 1 per connection; this leaves room for a few.
+const EXPENSIVE_MESSAGES = 4
+const EXPENSIVE_REFILL_MS = 30_000
+
+/** Sync step 1 (`0, 0`) or query-awareness (`3`): both single-byte varuints. */
+function isExpensive(bytes: Uint8Array): boolean {
+  return (bytes[0] === 0 && bytes[1] === 0) || bytes[0] === 3
+}
+
+/** Same rule as the HTTP side: only the proxy-written last entry counts. */
+function requestIp(request: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const header = request.headers['x-forwarded-for']
+    const value = Array.isArray(header) ? header.join(',') : header
+    const last = value?.split(',').at(-1)?.trim()
+    if (last) {
+      return last
+    }
+  }
+  return request.socket.remoteAddress || 'unknown'
+}
 
 interface Upgrade {
   boardId: string
@@ -97,6 +121,12 @@ export function attachWebSocket(
     // amplifier above it.
     maxPayload: config.maxMessageBytes,
   })
+  // Whatever a peer does not read piles up in this process: past this,
+  // the socket is dropped instead of buffered. Room for a full document
+  // plus a burst of relayed updates.
+  const maxBufferedBytes = 2 * config.maxDocBytes + 4 * config.maxMessageBytes
+  const upgradeLimiter = createIpLimiter(config.wsUpgradesPerMin, 60_000)
+  const openPerIp = new Map<string, number>()
 
   async function resolve(
     upgrade: Upgrade,
@@ -149,12 +179,19 @@ export function attachWebSocket(
       return
     }
     const bucket = createTokenBucket(config.rateLimitPer10s, 10_000)
+    const expensive = createTokenBucket(EXPENSIVE_MESSAGES, EXPENSIVE_REFILL_MS)
     const connection: RoomConnection = {
       role,
       send: (data) => {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(data)
+        if (ws.readyState !== ws.OPEN) {
+          return
         }
+        if (ws.bufferedAmount > maxBufferedBytes) {
+          log({ event: 'connection too slow', boardId: upgrade.boardId })
+          ws.terminate()
+          return
+        }
+        ws.send(data)
       },
       close: (code, reason) => ws.close(code, reason),
     }
@@ -162,7 +199,7 @@ export function attachWebSocket(
     log({ event: 'connection open', boardId: upgrade.boardId, role })
 
     const deliver = (bytes: Uint8Array): void => {
-      if (!bucket.take()) {
+      if (!bucket.take() || (isExpensive(bytes) && !expensive.take())) {
         ws.close(CLOSE.rateLimited, 'rate limit exceeded')
         return
       }
@@ -197,6 +234,31 @@ export function attachWebSocket(
         socket.destroy()
         return
       }
+      // Every upgrade costs a board lookup and, once open, a share of
+      // this process's memory: both are bounded per address before the
+      // handshake completes.
+      const ip = ipKey(requestIp(request, config.trustProxy))
+      const open = openPerIp.get(ip) ?? 0
+      if (open >= config.wsMaxConnectionsPerIp || !upgradeLimiter.take(ip)) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      openPerIp.set(ip, open + 1)
+      let counted = true
+      const uncount = (): void => {
+        if (!counted) {
+          return
+        }
+        counted = false
+        const remaining = (openPerIp.get(ip) ?? 1) - 1
+        if (remaining > 0) {
+          openPerIp.set(ip, remaining)
+        } else {
+          openPerIp.delete(ip)
+        }
+      }
+      socket.once('close', uncount)
       wss.handleUpgrade(request, socket, head, (ws) => {
         // Everything below is wired synchronously, before any await: the
         // socket already flows data the moment handleUpgrade returns, so a

@@ -303,3 +303,15 @@
     gap: var(--spacing-16);
   }
 }
+
+/* Sizes kept out of inline style attributes, which the
+   Content-Security-Policy (`style-src 'self'`) refuses. */
+.logotype-text-large {
+  font-size: 34px;
+  line-height: 34px;
+}
+
+.logotype-text-small {
+  font-size: 26px;
+  line-height: 26px;
+}

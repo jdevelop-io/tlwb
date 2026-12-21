@@ -4,15 +4,36 @@
 # such a proxy, so only those are trusted. Each proxied request then
 # forwards exactly one address, the resolved client, since the server
 # reads the last entry of that header when TRUST_PROXY is set.
+#
+# `trusted_proxies_strict` reads X-Forwarded-For from the right: the
+# client address is the first entry a trusted proxy did not write.
+# Without it Caddy takes the left-most entry, which the client wrote
+# itself whenever a proxy in front appends instead of replacing.
 {
 	servers {
 		trusted_proxies static private_ranges
+		trusted_proxies_strict
 	}
 }
 
 :8080 {
 	root * /srv
 	encode gzip
+
+	# Everything the product loads is served from this origin: scripts,
+	# styles, fonts, the API and the WebSocket. Images also come from
+	# data: and blob: URLs built in the browser. Keys sit in
+	# localStorage, so a strict policy is what stands between any future
+	# injection and every board key. HSTS belongs to the TLS front proxy.
+	header {
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy same-origin
+		-Server
+	}
 
 	@api path /api/*
 	handle @api {

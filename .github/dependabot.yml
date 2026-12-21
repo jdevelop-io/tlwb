@@ -1,0 +1,8 @@
+# Actions are pinned to commit SHAs in the workflows: this keeps those
+# pins current, one pull request a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

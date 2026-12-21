@@ -7,6 +7,9 @@ import { BoardMenu } from './board-menu'
 import { Logotype } from './logotype'
 import './top-bar.css'
 
+// The collaboration server refuses a longer name.
+const MAX_BOARD_NAME = 120
+
 function useBoardName(session: BoardSession): string {
   const [name, setName] = useState(session.store.getMeta().name)
   useEffect(
@@ -41,7 +44,9 @@ export function TopBar(props: {
     if (cancelledRef.current) {
       cancelledRef.current = false
     } else if (draft !== null && draft.trim() !== name) {
-      session.store.setMeta({ name: draft.trim() || 'Untitled' })
+      session.store.setMeta({
+        name: draft.trim().slice(0, MAX_BOARD_NAME) || 'Untitled',
+      })
     }
     setDraft(null)
   }
@@ -88,6 +93,7 @@ export function TopBar(props: {
       <span className="top-bar-divider" aria-hidden="true" />
       <input
         ref={nameInputRef}
+        maxLength={MAX_BOARD_NAME}
         className="board-name"
         aria-label="Board name"
         value={draft ?? name}

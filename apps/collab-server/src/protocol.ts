@@ -111,3 +111,38 @@ export function awarenessClientIds(update: Uint8Array): number[] {
   }
   return ids
 }
+
+export interface AwarenessEntry {
+  clientId: number
+  clock: number
+  /** The state as the peer wrote it: JSON text, `null` for a removal. */
+  state: string
+}
+
+/** Every entry of an awareness update; throws on malformed bytes. */
+export function decodeAwarenessEntries(update: Uint8Array): AwarenessEntry[] {
+  const decoder = decoding.createDecoder(update)
+  const count = decoding.readVarUint(decoder)
+  const entries: AwarenessEntry[] = []
+  for (let i = 0; i < count; i += 1) {
+    const clientId = decoding.readVarUint(decoder)
+    const clock = decoding.readVarUint(decoder)
+    const state = decoding.readVarString(decoder)
+    entries.push({ clientId, clock, state })
+  }
+  return entries
+}
+
+/** The inverse of `decodeAwarenessEntries`: an awareness update. */
+export function encodeAwarenessEntries(
+  entries: readonly AwarenessEntry[],
+): Uint8Array {
+  const encoder = encoding.createEncoder()
+  encoding.writeVarUint(encoder, entries.length)
+  for (const entry of entries) {
+    encoding.writeVarUint(encoder, entry.clientId)
+    encoding.writeVarUint(encoder, entry.clock)
+    encoding.writeVarString(encoder, entry.state)
+  }
+  return encoding.toUint8Array(encoder)
+}

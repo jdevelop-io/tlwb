@@ -45,7 +45,11 @@ export async function duplicateBoard(
   const snapshot = exportSnapshot(session.store)
   importSnapshot(store, {
     ...snapshot,
-    meta: { name: `${snapshot.meta.name} copy`, createdAt: now() },
+    // The collaboration server refuses a name past 120 characters.
+    meta: {
+      name: `${snapshot.meta.name} copy`.slice(0, 120),
+      createdAt: now(),
+    },
   })
   for (const element of snapshot.elements) {
     if (element.type === 'image') {

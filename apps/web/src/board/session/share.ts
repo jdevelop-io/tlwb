@@ -35,6 +35,12 @@ export async function shareBoard(
   const storage = deps.storage ?? localStorage
   const now = deps.now ?? Date.now
   const oldId = session.getSnapshot().boardId
+  // A board named before names were capped would be refused by the
+  // collaboration server, which takes at most 120 characters.
+  const name = session.store.getMeta().name
+  if (name.length > 120) {
+    session.store.setMeta({ name: name.slice(0, 120) })
+  }
 
   const hosted = await createHostedBoard()
   const keys: StoredKeys = { editKey: hosted.editKey, viewKey: hosted.viewKey }

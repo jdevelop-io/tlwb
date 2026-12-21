@@ -97,6 +97,7 @@ export async function withBoard<T>(
   let closed: { code: number; reason: string } | null = null
   const connection: RoomConnection = {
     role,
+    agent: true,
     send(data) {
       const message = decodeMessage(data)
       if (message.kind === 'sync-update') {

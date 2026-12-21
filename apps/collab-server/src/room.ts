@@ -7,10 +7,12 @@ import {
 import * as Y from 'yjs'
 import type { Role } from './keys'
 import {
-  awarenessClientIds,
+  type AwarenessEntry,
   CLOSE,
+  decodeAwarenessEntries,
   decodeMessage,
   encodeAwareness,
+  encodeAwarenessEntries,
   encodeSyncStep1,
   encodeSyncStep2,
   encodeUpdate,
@@ -18,6 +20,11 @@ import {
 
 export interface RoomConnection {
   role: Role
+  /**
+   * The server's own MCP agent. Only it may present itself as an agent
+   * on the awareness protocol: a browser claiming `isAgent` is reset.
+   */
+  agent?: boolean
   send(data: Uint8Array): void
   close(code: number, reason: string): void
 }
@@ -37,6 +44,8 @@ export interface RoomOptions {
    * and can never observe a document missing an update it covers.
    */
   applied(seq: number): Promise<void>
+  /** The clock awareness ownership is judged by; Date.now by default. */
+  now?: () => number
 }
 
 export interface Room {
@@ -51,9 +60,21 @@ export interface Room {
   destroy(): void
 }
 
+const META_KEYS = new Set(['name', 'createdAt'])
+const ROOT_TYPES = new Set(['elements', 'meta'])
+export const MAX_BOARD_NAME = 120
+
 function metaProblem(meta: Y.Map<unknown>): string | null {
+  for (const key of meta.keys()) {
+    if (!META_KEYS.has(key)) {
+      return `meta.${key.slice(0, 32)}`
+    }
+  }
   const name = meta.get('name')
-  if (name !== undefined && typeof name !== 'string') {
+  if (
+    name !== undefined &&
+    (typeof name !== 'string' || name.length > MAX_BOARD_NAME)
+  ) {
     return 'meta.name'
   }
   const createdAt = meta.get('createdAt')
@@ -72,18 +93,58 @@ function metaProblem(meta: Y.Map<unknown>): string | null {
  */
 // A client announces its own clientID, and a second one after a local
 // reconnect on the same socket. Anything past this is a peer inflating
-// a set that lives as long as its connection; the ids beyond it are
-// simply not tracked, and awareness drops their states on its own
-// outdated-state timeout instead of on leave.
-const MAX_AWARENESS_IDS = 32
+// the room's presence: states for ids beyond it are dropped, never
+// applied or relayed.
+const MAX_AWARENESS_IDS = 4
+// A live client renews its awareness every 15 seconds. A connection
+// silent for longer is most likely a half-open socket the client has
+// already replaced (a network switch keeps the same clientID): its ids
+// may then be taken over by the connection now speaking for them.
+const AWARENESS_TAKEOVER_MS = 20_000
+const MAX_PEER_NAME = 64
+
+/**
+ * The state as the room will apply and relay it, or null to drop the
+ * entry. A browser never gets the agent badge, and a name is cut to
+ * what the avatar stack can show. Anything that is not a JSON object
+ * (or a removal) is dropped.
+ */
+function sanitizeAwarenessState(state: string, agent: boolean): string | null {
+  if (state === 'null') {
+    return state
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(state)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null
+  }
+  const value = parsed as Record<string, unknown>
+  if (!agent && value.isAgent !== false) {
+    value.isAgent = false
+  }
+  if (typeof value.name === 'string' && value.name.length > MAX_PEER_NAME) {
+    value.name = value.name.slice(0, MAX_PEER_NAME)
+  }
+  return JSON.stringify(value)
+}
 
 export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
   const connections = new Set<RoomConnection>()
   const awarenessIds = new Map<RoomConnection, Set<number>>()
+  const lastAwareness = new Map<RoomConnection, number>()
+  const now = options.now ?? Date.now
   const awareness = new Awareness(doc)
   awareness.setLocalState(null)
   let staging = new Y.Doc()
   Y.applyUpdate(staging, Y.encodeStateAsUpdate(doc))
+  // An upper bound on the encoded document size, so the exact (and
+  // O(document)) re-encode runs only when the limit is actually near,
+  // instead of on every accepted message.
+  let sizeBound = Y.encodeStateAsUpdate(doc).byteLength
   let queue: Promise<void> = Promise.resolve()
 
   const relay = (update: Uint8Array, origin: unknown) => {
@@ -137,25 +198,42 @@ export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
   // handful of live connections, not thousands. Switch to a reverse
   // id -> owner map if a board's connection count ever makes this show
   // up in profiling.
-  function ownedByAnother(connection: RoomConnection, id: number): boolean {
+  /** The other connection that announced `id` first, if any. */
+  function otherOwner(
+    connection: RoomConnection,
+    id: number,
+  ): RoomConnection | null {
     for (const [owner, ids] of awarenessIds) {
       if (owner !== connection && ids.has(id)) {
-        return true
+        return owner
       }
     }
-    return false
+    return null
   }
 
   /** Null when every touched element and the meta are well-formed. */
   function findProblem(touched: Set<string>): string | null {
+    // Clients only ever use these two roots: anything else is data no
+    // one validates, riding along in every snapshot and every sync.
+    for (const name of staging.share.keys()) {
+      if (!ROOT_TYPES.has(name)) {
+        return 'unknown root type'
+      }
+    }
     const elements = staging.getMap('elements')
     for (const id of touched) {
       const raw = elements.get(id)
       if (raw === undefined) {
         continue // deleted
       }
-      if (!(raw instanceof Y.Map) || !validateElement(raw.toJSON())) {
-        return `element ${id}`
+      // The key is what clients address an element by: an element whose
+      // own id names another one would make edits land on that other one.
+      if (
+        !(raw instanceof Y.Map) ||
+        raw.get('id') !== id ||
+        !validateElement(raw.toJSON())
+      ) {
+        return `element ${id.slice(0, 64)}`
       }
     }
     return metaProblem(staging.getMap('meta'))
@@ -231,16 +309,24 @@ export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
       reject(connection, CLOSE.invalid, problem)
       return
     }
-    if (Y.encodeStateAsUpdate(staging).byteLength > options.maxDocBytes) {
-      reject(connection, CLOSE.tooLarge, 'document too large')
-      return
+    // Persist and relay exactly what integrating this message produced,
+    // see below. Its size plus the previous bound bounds the new size.
+    const diff = Y.mergeUpdates(emitted)
+    if (sizeBound + diff.byteLength > options.maxDocBytes) {
+      const exact = Y.encodeStateAsUpdate(staging).byteLength
+      if (exact > options.maxDocBytes) {
+        reject(connection, CLOSE.tooLarge, 'document too large')
+        return
+      }
+      sizeBound = exact
+    } else {
+      sizeBound += diff.byteLength
     }
     // Persist and relay exactly what integrating this message produced,
     // never a full re-encode: `Y.encodeStateAsUpdate(staging)` carries
     // the document's entire delete set, which would make the persisted
     // update log grow as O(updates x deletions) instead of O(this
     // update). `changed` is true here, so `emitted` is never empty.
-    const diff = Y.mergeUpdates(emitted)
     let seq: number
     try {
       seq = await options.persist(diff)
@@ -307,28 +393,53 @@ export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
           connection.close(CLOSE.tooLarge, 'awareness too large')
           return
         }
-        let ids: number[]
+        let entries: AwarenessEntry[]
         try {
-          ids = awarenessClientIds(message.update)
+          entries = decodeAwarenessEntries(message.update)
         } catch {
-          return
+          return // malformed awareness payload: ignore it
         }
         const owned = awarenessIds.get(connection) ?? new Set<number>()
-        for (const id of ids) {
-          if (owned.size >= MAX_AWARENESS_IDS) {
-            break
+        awarenessIds.set(connection, owned)
+        const nowMs = now()
+        lastAwareness.set(connection, nowMs)
+        const accepted: AwarenessEntry[] = []
+        for (const entry of entries) {
+          // A connection speaks only for the clientIDs it announced
+          // first: a state for someone else's id would let any viewer
+          // impersonate them, move their cursor, or freeze it with a
+          // high clock. The one exception is an owner gone silent.
+          const owner = otherOwner(connection, entry.clientId)
+          if (owner) {
+            const ownerSpoke = lastAwareness.get(owner) ?? 0
+            if (nowMs - ownerSpoke < AWARENESS_TAKEOVER_MS) {
+              continue
+            }
+            awarenessIds.get(owner)?.delete(entry.clientId)
           }
-          // A connection can announce any clientID (awareness content is
-          // never validated), but only the connection that announced it
-          // first may later remove it on leave: otherwise one peer could
-          // claim another's clientID and wipe their cursor on leave.
-          if (!ownedByAnother(connection, id)) {
-            owned.add(id)
+          if (!owned.has(entry.clientId)) {
+            if (owned.size >= MAX_AWARENESS_IDS) {
+              continue
+            }
+            owned.add(entry.clientId)
+          }
+          const state = sanitizeAwarenessState(
+            entry.state,
+            connection.agent === true,
+          )
+          if (state !== null) {
+            accepted.push({ ...entry, state })
           }
         }
-        awarenessIds.set(connection, owned)
+        if (accepted.length === 0) {
+          return
+        }
         try {
-          applyAwarenessUpdate(awareness, message.update, connection)
+          applyAwarenessUpdate(
+            awareness,
+            encodeAwarenessEntries(accepted),
+            connection,
+          )
         } catch {
           // Malformed awareness payload: ignore it, do not break the room.
         }
@@ -348,6 +459,7 @@ export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
     connections.delete(connection)
     const owned = awarenessIds.get(connection)
     awarenessIds.delete(connection)
+    lastAwareness.delete(connection)
     if (owned && owned.size > 0) {
       removeAwarenessStates(awareness, [...owned], null)
     }
@@ -390,6 +502,7 @@ export function createRoom(doc: Y.Doc, options: RoomOptions): Room {
       staging.destroy()
       connections.clear()
       awarenessIds.clear()
+      lastAwareness.clear()
     },
   }
 }
